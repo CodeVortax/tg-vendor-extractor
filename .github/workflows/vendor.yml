@@ -1,0 +1,242 @@
+name: vendor
+
+# Only ever started by hand: no push, pull_request or schedule trigger.
+on:
+  workflow_dispatch:
+    inputs:
+      post:
+        description: "Telegram post to extract (<channel>/<message_id>)"
+        type: string
+        default: "cheipos/3512"
+      device_branch:
+        description: "Branch of CodeVortax/android_device_realme_RE58BC"
+        type: string
+        default: "main"
+      target_branch:
+        description: "Branch to push in CodeVortax/vendor_realme_RE58BC (empty = its default branch)"
+        type: string
+        default: ""
+      fail_on_missing:
+        description: "Fail instead of pushing when a required blob is missing"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Build the vendor tree but do not push it"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vendor-extract
+  cancel-in-progress: false
+
+env:
+  DEVICE: RE58BC
+  VENDOR_DIR: vendor/realme/RE58BC
+  DEVICE_REPO: CodeVortax/android_device_realme_RE58BC
+  TARGET_REPO: CodeVortax/vendor_realme_RE58BC
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  extract:
+    name: Extract ${{ inputs.post }} into ${{ env.VENDOR_DIR }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Check out the extractor
+        uses: actions/checkout@v4
+
+      - name: Check the required secrets exist
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          GH_PAT: ${{ secrets.GH_PAT }}
+        # Values are never printed, only names.
+        run: |
+          failed=0
+          for name in TG_API_ID TG_API_HASH TG_SESSION GH_PAT; do
+            if [ -z "$(printenv "$name")" ]; then
+              echo "::error::secret $name is not set on this repository"
+              failed=1
+            fi
+          done
+          # Belt and braces: these three must never show up in a log.
+          echo "::add-mask::$TG_API_HASH"
+          echo "::add-mask::$TG_SESSION"
+          echo "::add-mask::$GH_PAT"
+          exit "$failed"
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Install tools and Telethon
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends e2fsprogs erofs-utils cpio
+          # simg2img is nice to have; unpack_image.py can expand sparse images itself.
+          sudo apt-get install -y -qq --no-install-recommends android-sdk-libsparse-utils \
+            || echo "simg2img not packaged here, the built-in sparse converter will be used"
+          # A venv keeps pip away from the PEP 668 protected system python.
+          if python3 -m venv .venv; then
+            .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2"
+            echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+          else
+            python3 -m pip install --quiet --disable-pip-version-check \
+              --break-system-packages "telethon>=1.36,<2"
+          fi
+
+      - name: Download the post
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          POST: ${{ inputs.post }}
+        run: python3 scripts/tg_download.py --post "$POST" --out download
+
+      - name: Unpack the vendor image (sparse / ext4 / erofs)
+        run: python3 scripts/unpack_image.py --in download --out work/images
+
+      - name: Fetch proprietary-files.txt from the device tree
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          DEVICE_BRANCH: ${{ inputs.device_branch }}
+        run: |
+          set -eu
+          auth="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_PAT" | base64 -w0)"
+          url="https://github.com/$DEVICE_REPO.git"
+          if ! git -c "$auth" clone --quiet --depth 1 --branch "$DEVICE_BRANCH" "$url" device-tree; then
+            echo "$DEVICE_BRANCH not found, using the repository default branch"
+            rm -rf device-tree
+            git -c "$auth" clone --quiet --depth 1 "$url" device-tree
+          fi
+          test -f device-tree/proprietary-files.txt \
+            || { echo "::error::$DEVICE_REPO has no proprietary-files.txt"; exit 1; }
+          echo "proprietary-files.txt: $(wc -l < device-tree/proprietary-files.txt) lines"
+
+      - name: Build ${{ env.VENDOR_DIR }}
+        id: build
+        env:
+          FAIL_ON_MISSING: ${{ inputs.fail_on_missing }}
+          POST: ${{ inputs.post }}
+        run: |
+          extra=""
+          if [ "$FAIL_ON_MISSING" = "true" ]; then extra="--fail-on-missing"; fi
+          set +e
+          python3 scripts/gen_vendor.py \
+            --list device-tree/proprietary-files.txt \
+            --images-json work/images/images.json \
+            --out "out/$VENDOR_DIR" \
+            --report work/report \
+            --owner realme \
+            --device "$DEVICE" \
+            --source "$POST" \
+            $extra
+          status=$?
+          set -e
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+
+      - name: Report missing files
+        if: always()
+        run: |
+          {
+            echo "## Missing files"
+            echo
+            for f in work/report/missing-required.txt work/report/missing-optional.txt; do
+              [ -f "$f" ] || continue
+              label="$(basename "$f" .txt)"
+              if [ -s "$f" ]; then
+                echo "<details><summary>$label ($(wc -l < "$f"))</summary>"
+                echo
+                sed 's/.*/- `&`/' "$f"
+                echo
+                echo "</details>"
+              else
+                echo "$label: none"
+              fi
+              echo
+            done
+            if [ -f work/report/summary.md ]; then cat work/report/summary.md; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f work/report/missing-required.txt ] && [ -s work/report/missing-required.txt ]; then
+            while read -r path; do
+              echo "::warning file=$VENDOR_DIR::missing blob: $path"
+            done < work/report/missing-required.txt
+          fi
+          find "out/$VENDOR_DIR/proprietary" -type f 2>/dev/null | wc -l \
+            | xargs -r echo "blobs on disk:"
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vendor-extract-report
+          path: work/report
+          if-no-files-found: warn
+
+      - name: Push to ${{ env.TARGET_REPO }}
+        if: success()
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+          TARGET_BRANCH: ${{ inputs.target_branch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SOURCE_POST: ${{ inputs.post }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry run: not pushing"
+            exit 0
+          fi
+
+          auth="http.https://github.com/.extraheader=AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_PAT" | base64 -w0)"
+          git -c "$auth" clone --quiet "https://github.com/$TARGET_REPO.git" target
+          cd target
+
+          branch="$TARGET_BRANCH"
+          if [ -z "$branch" ]; then
+            branch="$(git rev-parse --abbrev-ref HEAD)"
+          fi
+          git checkout --quiet -B "$branch"
+
+          # The repository is the vendor tree itself; only the blob tree is
+          # replaced wholesale so stale blobs cannot survive a rerun.
+          rm -rf proprietary
+          cp -a "$GITHUB_WORKSPACE/out/$VENDOR_DIR/." .
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "no changes to commit; $TARGET_REPO is up to date"
+            exit 0
+          fi
+
+          git -c user.name="tg-vendor-extractor" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --quiet -m "Update $DEVICE vendor blobs from $SOURCE_POST" \
+              -m "Generated by $RUN_URL"
+          git -c "$auth" push --quiet origin "HEAD:$branch"
+          echo "pushed $(git rev-parse --short HEAD) to $TARGET_REPO ($branch)"
+
+      - name: Summarise
+        if: always()
+        run: |
+          {
+            echo
+            echo "### Result"
+            if [ "${{ steps.build.outcome }}" = "success" ]; then
+              echo "- vendor tree built in \`out/$VENDOR_DIR\`"
+            else
+              echo "- build step ended as \`${{ steps.build.outcome }}\`, see the log above"
+            fi
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              echo "- dry run: nothing pushed"
+            elif [ "${{ job.status }}" = "success" ]; then
+              echo "- pushed to https://github.com/$TARGET_REPO"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
