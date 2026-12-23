@@ -223,31 +223,42 @@ def mount_extract(img, dest):
     return count_files(dest) > 0
 
 
-def extract(img, fs, dest):
+def reset_dir(dest):
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
     os.makedirs(dest, exist_ok=True)
+
+
+def extract(img, fs, dest):
+    # Tools may change into dest (fsck.erofs --extract writes into its cwd), so
+    # always hand them an absolute image path.
+    img = os.path.abspath(img)
+    dest = os.path.abspath(dest)
+    reset_dir(dest)
     attempts = []
     if fs == "ext4":
         attempts.append((["debugfs", "-R", f"rdump / {dest}", img], None))
         attempts.append((["7z", "x", "-y", f"-o{dest}", img], None))
     elif fs == "erofs":
-        # fsck.erofs extracts into the working directory; the value of
-        # --extract is for extended attributes, so try both shapes.
+        # fsck.erofs extracts into the working directory with --extract, or
+        # into the directory named by --extract=DIR.
         attempts.append((["fsck.erofs", "--extract", img], dest))
         attempts.append((["fsck.erofs", f"--extract={dest}", img], None))
         attempts.append((["7z", "x", "-y", f"-o{dest}", img], None))
 
     for argv, cwd in attempts:
+        reset_dir(dest)
         log(f"  trying: {' '.join(argv)}")
         rc, out = run_progress(argv, cwd=cwd, watch=dest)
         cleanup(dest)
         files = count_files(dest)
-        if files > 0:
+        if rc == 0 and files > 0:
             log(f"  extracted with {argv[0]} ({files} files)")
             return True
         detail = " ".join(out.strip().splitlines()[-1:])[:200]
-        log(f"  {argv[0]} did not populate the output (rc={rc}) {detail}")
+        log(f"  {argv[0]} failed (rc={rc}, {files} files) {detail}")
+        reset_dir(dest)
 
-    cleanup(dest)
     if mount_extract(img, dest):
         log(f"  extracted with loop mount ({count_files(dest)} files)")
         return True

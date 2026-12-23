@@ -290,8 +290,13 @@ def write_partition(src_path, meta, part, dest, chunk=64 << 20):
                     remaining -= step
                     written += step
                 continue
-            device = meta["devices"][ext.target_source]
-            reader.seek((device["first_logical_sector"] + ext.target_data) * SECTOR)
+            if ext.target_type != TARGET_LINEAR:
+                raise SystemExit(
+                    f"error: {part.name}: unsupported extent target type {ext.target_type}"
+                )
+            # LINEAR target_data is already an absolute sector on the block
+            # device (liblp validates it against first_logical_sector).
+            reader.seek(ext.target_data * SECTOR)
             while remaining > 0:
                 data = reader.read(min(remaining, chunk))
                 if not data:
@@ -367,7 +372,7 @@ def main():
     wanted = [name for name in wanted if name not in skipped]
     missing = [w for w in wanted if w not in names]
     result = {"image": os.path.basename(args.image), "layout": meta["layout"],
-              "partitions": [], "absent": [], "skipped": skipped}
+              "partitions": [], "empty": [], "absent": [], "skipped": skipped}
     if missing:
         log(f"absent from the metadata: {', '.join(sorted(missing))}")
         result["absent"] = sorted(missing)
@@ -376,8 +381,13 @@ def main():
         part = next((p for p in meta["partitions"] if p.name == name), None)
         if not part:
             continue
+        part_bytes = partition_size(meta, part)
+        if part_bytes == 0:
+            log(f"skipping empty partition {name} (0 B)")
+            result["empty"].append(name)
+            continue
         dest = os.path.join(args.out, f"{name}.img")
-        log(f"extracting {name} ({human(partition_size(meta, part))}) -> {dest}")
+        log(f"extracting {name} ({human(part_bytes)}) -> {dest}")
         size = write_partition(image, meta, part, dest)
         digest = hashlib.sha256()
         with open(dest, "rb") as fh:
