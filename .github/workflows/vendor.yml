@@ -41,7 +41,8 @@ env:
 
 jobs:
   extract:
-    name: Extract ${{ inputs.post }} into ${{ env.VENDOR_DIR }}
+    # The env context is not available in a job name; keep it to inputs.
+    name: Extract ${{ inputs.post }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -119,7 +120,7 @@ jobs:
             || { echo "::error::$DEVICE_REPO has no proprietary-files.txt"; exit 1; }
           echo "proprietary-files.txt: $(wc -l < device-tree/proprietary-files.txt) lines"
 
-      - name: Build ${{ env.VENDOR_DIR }}
+      - name: Build vendor/realme/RE58BC
         id: build
         env:
           FAIL_ON_MISSING: ${{ inputs.fail_on_missing }}
@@ -180,7 +181,7 @@ jobs:
           path: work/report
           if-no-files-found: warn
 
-      - name: Push to ${{ env.TARGET_REPO }}
+      - name: Push to the vendor repo
         if: success()
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
