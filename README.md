@@ -32,7 +32,7 @@ The only trigger is `workflow_dispatch`, so nothing runs on its own.
 6. Copies every listed blob that actually exists in the image into
    `proprietary/<path>`, except files the Android build generates itself:
    `vendor`/`odm` `etc/group`, `etc/passwd`, `etc/fs_config_*`,
-   `etc/selinux/*`, `build.prop`, `NOTICE.xml`, and stock `vendor/etc/init/*.rc`
+   `etc/selinux/*`, `build.prop`, `NOTICE.xml*`, and stock `vendor/etc/init/*.rc`
    files for services the ROM generates itself. Those are reported as skipped
    and never pushed. It generates:
    - `Android.bp` — `cc_prebuilt_library_shared` / `cc_prebuilt_binary` for ELF,

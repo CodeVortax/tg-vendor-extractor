@@ -76,7 +76,7 @@ def is_build_generated(blob_path):
         return True
     if rest == "build.prop" or rest.endswith("/build.prop"):
         return True
-    if rest == "NOTICE.xml" or rest.endswith("/NOTICE.xml"):
+    if "NOTICE.xml" in rest:
         return True
     if partition == "vendor":
         init_rc = re.match(r"^etc/init/(.+)\.rc$", rest)
