@@ -1,0 +1,17 @@
+# Local run artefacts: downloaded posts, unpacked images, generated trees.
+# The workflow keeps all of these outside the repository; these rules stop a
+# local run from ever committing blobs or a Telegram session by accident.
+/scratch/
+/.scratch/
+/download/
+/work/
+/out/
+/report/
+*.img
+*.raw
+*.sparse
+*.bin.gz
+*.tar.md5
+__pycache__/
+*.pyc
+*.session
