@@ -27,7 +27,7 @@ on:
       upload_gofile:
         description: "Also upload the tree to gofile.io and print a download link"
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read

@@ -59,7 +59,7 @@ with an error naming the missing secret.
 | `target_branch` | *(empty)* | branch to push; empty means the repo's default branch |
 | `fail_on_missing` | `true` | fail instead of pushing when a required blob is absent |
 | `dry_run` | `false` | build and report, but do not push |
-| `upload_gofile` | `true` | pack the tree and upload it to gofile.io |
+| `upload_gofile` | `false` | pack the tree and upload it to gofile.io |
 
 ## Notes
 
@@ -73,8 +73,8 @@ with an error naming the missing secret.
   printed. Anonymous gofile links expire after a period of inactivity, so use a
   `GOFILE_TOKEN` secret if the link has to last.
   Caveat: this repository is public, so its run logs and summaries are public —
-  anyone reading them can follow the gofile link. Pass `upload_gofile: false`
-  if the blobs must not be reachable that way.
+  anyone reading them can follow the gofile link. Uploading is therefore off by
+  default; only opt in when the link is meant to be public.
 - Symlink entries (`;SYMLINK=...`) are materialised as a copy of the blob, so
   both paths exist. Git stores identical content once, so this costs little.
 - `*_dlkm` paths go through `PRODUCT_COPY_FILES`, since Soong has no install
