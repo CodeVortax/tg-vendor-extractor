@@ -24,7 +24,9 @@ The only trigger is `workflow_dispatch`, so nothing runs on its own.
      paths that have no fitting Soong module type.
 5. Writes a report (`missing-required.txt`, `missing-optional.txt`,
    `symlinks.txt`, `summary.md`) to the job summary and as an artifact.
-6. Commits and pushes the tree to `CodeVortax/vendor_realme_RE58BC`.
+6. Optionally packs the tree and uploads it to gofile.io, printing the download
+   link in the job summary (see below).
+7. Commits and pushes the tree to `CodeVortax/vendor_realme_RE58BC`.
 
 Blobs that are not in the image are only reported — never invented. Lines
 prefixed with `-` in `proprietary-files.txt` count as optional. With
@@ -39,6 +41,12 @@ prefixed with `-` in `proprietary-files.txt` count as optional. With
 | `TG_SESSION` | Telethon `StringSession`, must be authorised |
 | `GH_PAT` | clone the device tree and push the vendor repo |
 
+Optional:
+
+| Name | Used for |
+| --- | --- |
+| `GOFILE_TOKEN` | gofile.io account token; without it the upload is anonymous |
+
 They are read from the environment only, never printed; the job fails early
 with an error naming the missing secret.
 
@@ -51,9 +59,22 @@ with an error naming the missing secret.
 | `target_branch` | *(empty)* | branch to push; empty means the repo's default branch |
 | `fail_on_missing` | `true` | fail instead of pushing when a required blob is absent |
 | `dry_run` | `false` | build and report, but do not push |
+| `upload_gofile` | `true` | pack the tree and upload it to gofile.io |
 
 ## Notes
 
+- **gofile upload.** `scripts/upload_gofile.py` tars the vendor tree plus the
+  report, asks `api.gofile.io/servers` for a store, posts the archive to
+  `/contents/uploadfile` and prints the `https://gofile.io/d/...` link as soon
+  as the upload is accepted. Archives over `--max-part-mib` (1900 by default)
+  are split into `part01`, `part02`, ... which are uploaded into one folder, so
+  there is one link for all parts. Upload and packing both print progress.
+  The token, if any, is only read from an environment variable and never
+  printed. Anonymous gofile links expire after a period of inactivity, so use a
+  `GOFILE_TOKEN` secret if the link has to last.
+  Caveat: this repository is public, so its run logs and summaries are public —
+  anyone reading them can follow the gofile link. Pass `upload_gofile: false`
+  if the blobs must not be reachable that way.
 - Symlink entries (`;SYMLINK=...`) are materialised as a copy of the blob, so
   both paths exist. Git stores identical content once, so this costs little.
 - `*_dlkm` paths go through `PRODUCT_COPY_FILES`, since Soong has no install

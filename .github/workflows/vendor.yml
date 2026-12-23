@@ -24,6 +24,10 @@ on:
         description: "Build the vendor tree but do not push it"
         type: boolean
         default: false
+      upload_gofile:
+        description: "Also upload the tree to gofile.io and print a download link"
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -173,6 +177,42 @@ jobs:
           find "out/$VENDOR_DIR/proprietary" -type f 2>/dev/null | wc -l \
             | xargs -r echo "blobs on disk:"
 
+      - name: Upload the tree to gofile.io
+        id: gofile
+        if: success() && inputs.upload_gofile
+        env:
+          # Optional: a gofile account token. Unset means an anonymous upload.
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          POST: ${{ inputs.post }}
+        run: |
+          set -eu
+          args=""
+          if [ -n "${GOFILE_TOKEN:-}" ]; then
+            echo "::add-mask::$GOFILE_TOKEN"
+            args="--token-env GOFILE_TOKEN"
+          fi
+          python3 scripts/upload_gofile.py \
+            --path "out/$VENDOR_DIR" \
+            --path work/report \
+            --name "vendor-realme-RE58BC-$(date -u +%Y%m%d-%H%M)" \
+            --json work/report/gofile.json \
+            --workdir work/gofile $args
+
+          link="$(python3 -c 'import json;print(json.load(open("work/report/gofile.json")).get("link",""))')"
+          folder="$(python3 -c 'import json;print(json.load(open("work/report/gofile.json")).get("folder",""))')"
+          echo "link=$link" >> "$GITHUB_OUTPUT"
+          echo "folder=$folder" >> "$GITHUB_OUTPUT"
+          if [ -n "$link" ]; then
+            echo "::notice title=gofile download::$link"
+            {
+              echo "### gofile download"
+              echo
+              echo "- $link"
+              if [ -n "$folder" ]; then echo "- all parts: $folder"; fi
+              echo "- anonymous gofile links expire after a period of inactivity"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@v4
@@ -239,5 +279,8 @@ jobs:
               echo "- dry run: nothing pushed"
             elif [ "${{ job.status }}" = "success" ]; then
               echo "- pushed to https://github.com/$TARGET_REPO"
+            fi
+            if [ -n "${{ steps.gofile.outputs.link }}" ]; then
+              echo "- gofile download: ${{ steps.gofile.outputs.link }}"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
