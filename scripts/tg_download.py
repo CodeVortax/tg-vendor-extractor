@@ -10,6 +10,46 @@ import asyncio
 import json
 import os
 import sys
+import time
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def human(size):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"
+
+
+class Progress:
+    """Report transfer progress often enough to prove the job is alive."""
+
+    def __init__(self, label, interval=5.0):
+        self.label = label
+        self.interval = interval
+        self.started = time.monotonic()
+        self.last = 0.0
+        self.last_pct = -1
+
+    def __call__(self, current, total):
+        now = time.monotonic()
+        pct = int(current * 100 / total) if total else -1
+        # Every 5 seconds, or on each new 10% step if nothing moved otherwise.
+        if now - self.last < self.interval and pct != -1 and pct // 10 == self.last_pct // 10:
+            return
+        if pct != -1 and pct == self.last_pct and now - self.last < self.interval * 4:
+            return
+        self.last, self.last_pct = now, pct
+        elapsed = max(now - self.started, 0.001)
+        speed = current / elapsed
+        if total:
+            log(f"  {self.label}: {human(current)} / {human(total)} ({pct}%), {human(speed)}/s")
+        else:
+            log(f"  {self.label}: {human(current)}, {human(speed)}/s")
 
 
 def env(name):
@@ -63,6 +103,7 @@ async def download(channel, msg_id, outdir):
         sys.exit("error: TG_API_ID is not an integer")
     del api_id_raw
 
+    log(f"connecting to Telegram (api id {api_id})")
     client = TelegramClient(
         StringSession(env("TG_SESSION")),
         api_id,
@@ -74,11 +115,14 @@ async def download(channel, msg_id, outdir):
     async with client:
         if not await client.is_user_authorized():
             sys.exit("error: TG_SESSION is not an authorized session")
+        log("session authorised, resolving channel")
         try:
             entity = await client.get_entity(channel)
         except Exception as exc:  # noqa: BLE001 - surface a readable message
             sys.exit(f"error: cannot resolve channel {channel!r}: {type(exc).__name__}: {exc}")
+        log(f"channel resolved: {getattr(entity, 'title', channel)!r}")
 
+        log(f"fetching message {msg_id}")
         message = await client.get_messages(entity, ids=msg_id)
         if message is None:
             sys.exit(f"error: message {channel}/{msg_id} not found (or not visible to this account)")
@@ -86,6 +130,7 @@ async def download(channel, msg_id, outdir):
         messages = [message]
         if getattr(message, "grouped_id", None):
             # An album: grab the siblings so we do not miss an image or part file.
+            log("message belongs to an album, collecting the other parts")
             lo, hi = msg_id - 10, msg_id + 10
             siblings = [
                 m
@@ -95,21 +140,30 @@ async def download(channel, msg_id, outdir):
             if siblings:
                 messages = sorted(siblings, key=lambda m: m.id)
 
+        media = [m for m in messages if has_media(m)]
+        if not media:
+            sys.exit(f"error: message {channel}/{msg_id} has no downloadable media")
+        planned = sum(getattr(m.document or m.photo, "size", 0) for m in media)
+        log(f"{len(media)} file(s) to download, about {human(planned)} in total")
+
         downloaded = []
-        for msg in messages:
-            if not has_media(msg):
-                continue
+        for index, msg in enumerate(media, 1):
             name = document_name(msg) if msg.document else None
             target = os.path.join(outdir, name) if name else outdir
-            path = await client.download_media(msg, file=target)
+            size = getattr(msg.document or msg.photo, "size", 0)
+            log(f"[{index}/{len(media)}] downloading {name or 'unnamed'} ({human(size)})")
+            path = await client.download_media(
+                msg, file=target, progress_callback=Progress(name or f"message {msg.id}")
+            )
             if not path:
+                log(f"[{index}/{len(media)}] no file returned for message {msg.id}, skipping")
                 continue
             path = os.path.abspath(path)
-            size = os.path.getsize(path)
+            actual = os.path.getsize(path)
             downloaded.append(
-                {"path": path, "name": os.path.basename(path), "size": size, "message_id": msg.id}
+                {"path": path, "name": os.path.basename(path), "size": actual, "message_id": msg.id}
             )
-            print(f"downloaded: {os.path.basename(path)} ({size} bytes) from message {msg.id}")
+            log(f"[{index}/{len(media)}] done: {os.path.basename(path)} ({human(actual)}) from message {msg.id}")
 
         if not downloaded:
             sys.exit(f"error: message {channel}/{msg_id} has no downloadable media")
@@ -132,7 +186,7 @@ def main():
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
     total = sum(f["size"] for f in downloaded)
-    print(f"total: {len(downloaded)} file(s), {total} bytes")
+    log(f"total: {len(downloaded)} file(s), {human(total)}")
 
 
 if __name__ == "__main__":

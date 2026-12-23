@@ -14,6 +14,7 @@ import re
 import shutil
 import struct
 import sys
+import time
 
 PARTITION_VARS = {
     "vendor": "TARGET_COPY_OUT_VENDOR",
@@ -36,6 +37,10 @@ PARTITION_PROPS = {
 PARTITION_PROP_ORDER = ("vendor", "device_specific", "product_specific", "system_ext_specific")
 
 ET_DYN = 3
+
+
+def log(msg):
+    print(msg, flush=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -359,6 +364,9 @@ def main():
     roots = load_roots(args.images_json, args.search)
     if not roots:
         sys.exit("error: no extracted image directory to search in")
+    log(f"{len(entries)} entries in {os.path.basename(args.file_list)}")
+    for directory, hint in roots:
+        log(f"  searching {directory}" + (f" (partition {hint})" if hint else ""))
 
     outdir = os.path.abspath(args.outdir)
     proprietary = os.path.join(outdir, "proprietary")
@@ -377,6 +385,7 @@ def main():
     missing_optional = []
     symlink_notes = []
     symlinked = []
+    started = last_report = time.monotonic()
 
     def take(blob_path, src_on_disk):
         """Copy one blob into the tree and append its module."""
@@ -399,28 +408,36 @@ def main():
         mod["name"] = unique_name(mod.pop("base"), taken)
         modules.append(mod)
 
-    for entry in entries:
+    for index, entry in enumerate(entries, 1):
         found, was_link = locate(entry, roots)
         if not found:
             (missing_optional if entry.optional else missing).append(entry.path)
-            continue
-        if was_link:
-            symlink_notes.append(f"{entry.path} (list entry is a symlink; stored as a regular file)")
-        take(entry.path, found)
+        else:
+            if was_link:
+                symlink_notes.append(f"{entry.path} (list entry is a symlink; stored as a regular file)")
+            take(entry.path, found)
 
-        link = entry.extras.get("SYMLINK")
-        if not link:
-            continue
-        link_path = resolve_link(entry, link)
-        if not link_path or link_path in copied:
-            continue
-        target = os.path.join(proprietary, entry.path)
-        if not os.path.isfile(target):
-            continue
-        # Materialise the link target so both paths exist. Nothing is invented:
-        # the bytes are exactly the blob's bytes.
-        take(link_path, target)
-        symlinked.append(f"{link_path} -> {entry.path}")
+            link = entry.extras.get("SYMLINK")
+            if link:
+                link_path = resolve_link(entry, link)
+                target = os.path.join(proprietary, entry.path)
+                if link_path and link_path not in copied and os.path.isfile(target):
+                    # Materialise the link target so both paths exist. Nothing is
+                    # invented: the bytes are exactly the blob's bytes.
+                    take(link_path, target)
+                    symlinked.append(f"{link_path} -> {entry.path}")
+
+        # Progress every 200 entries and at least every 10 seconds, so a long
+        # list never looks hung.
+        now = time.monotonic()
+        if index % 200 == 0 or now - last_report >= 10 or index == len(entries):
+            last_report = now
+            log(
+                f"  [{index}/{len(entries)}] {index * 100 // len(entries)}% "
+                f"copied {len(copied)}, modules {len(modules)}, "
+                f"copy-files {len(copy_files)}, missing {len(missing) + len(missing_optional)} "
+                f"({int(now - started)}s)"
+            )
 
     with open(os.path.join(outdir, "Android.bp"), "w", encoding="utf-8") as fh:
         fh.write(render_bp(modules, args.device))
@@ -457,12 +474,15 @@ def main():
     with open(os.path.join(reportdir, "summary.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(summary).rstrip() + "\n")
 
-    print(f"blobs: {len(copied)}, modules: {len(modules)}, copy-files: {len(copy_files)}")
-    print(f"missing required: {len(missing)}, missing optional: {len(missing_optional)}")
-    for item in sorted(missing):
-        print(f"  missing (required): {item}")
-    for item in sorted(missing_optional):
-        print(f"  missing (optional): {item}")
+    log(f"blobs: {len(copied)}, modules: {len(modules)}, copy-files: {len(copy_files)}")
+    log(f"missing required: {len(missing)}, missing optional: {len(missing_optional)}")
+    # The full lists are in the report files; keep the log readable.
+    for label, items in (("required", missing), ("optional", missing_optional)):
+        for item in sorted(items)[:20]:
+            log(f"  missing ({label}): {item}")
+        if len(items) > 20:
+            log(f"  ... {len(items) - 20} more missing ({label}), see "
+                f"{os.path.join(args.reportdir, 'missing-' + label + '.txt')}")
 
     if missing and args.fail_on_missing:
         print("error: required blobs are missing from the image", file=sys.stderr)

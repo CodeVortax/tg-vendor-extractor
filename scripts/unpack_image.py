@@ -12,6 +12,7 @@ Writes ``<out>/images.json`` describing what was unpacked.
 """
 
 import argparse
+import collections
 import gzip
 import json
 import lzma
@@ -22,6 +23,8 @@ import struct
 import subprocess
 import sys
 import tarfile
+import threading
+import time
 import zipfile
 
 SIG_SPARSE = 0xED26FF3A
@@ -38,6 +41,14 @@ CHUNK_CRC32 = 0xCAC4
 
 def log(msg):
     print(msg, flush=True)
+
+
+def human(size):
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if size < 1024 or unit == "GiB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return f"{size:.1f} GiB"
 
 
 def sanitize(name):
@@ -134,6 +145,49 @@ def run(argv, cwd=None):
     return proc.returncode, text
 
 
+def run_progress(argv, cwd=None, watch=None, interval=15.0):
+    """Run a long tool, echoing its output and proving every few seconds it lives.
+
+    Extraction of a multi-GB image takes minutes during which debugfs and
+    fsck.erofs print nothing, so print elapsed time and the file count in the
+    output directory as a heartbeat.
+    """
+    label = " ".join(os.path.basename(a) for a in argv[:2])
+    try:
+        proc = subprocess.Popen(
+            argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, bufsize=1, errors="replace",
+        )
+    except FileNotFoundError:
+        return 127, f"{argv[0]}: not found"
+
+    started = time.monotonic()
+    last_beat = started
+    tail = collections.deque(maxlen=8)
+
+    def reader():
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line:
+                tail.append(line)
+                log(f"    {line}")
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+
+    while proc.poll() is None:
+        time.sleep(1)
+        now = time.monotonic()
+        if now - last_beat >= interval:
+            last_beat = now
+            extra = f", {count_files(watch)} files so far" if watch else ""
+            log(f"  {label}: still running after {int(now - started)}s{extra}")
+    thread.join(timeout=5)
+    elapsed = int(time.monotonic() - started)
+    log(f"  {label}: finished in {elapsed}s (rc={proc.returncode})")
+    return proc.returncode, "\n".join(tail)
+
+
 def count_files(path):
     total = 0
     for _root, _dirs, files in os.walk(path):
@@ -183,12 +237,14 @@ def extract(img, fs, dest):
         attempts.append((["7z", "x", "-y", f"-o{dest}", img], None))
 
     for argv, cwd in attempts:
-        rc, out = run(argv, cwd=cwd)
+        log(f"  trying: {' '.join(argv)}")
+        rc, out = run_progress(argv, cwd=cwd, watch=dest)
         cleanup(dest)
-        if count_files(dest) > 0:
-            log(f"  extracted with {argv[0]} ({count_files(dest)} files)")
+        files = count_files(dest)
+        if files > 0:
+            log(f"  extracted with {argv[0]} ({files} files)")
             return True
-        detail = " ".join(out.strip().splitlines()[-1:])[:160]
+        detail = " ".join(out.strip().splitlines()[-1:])[:200]
         log(f"  {argv[0]} did not populate the output (rc={rc}) {detail}")
 
     cleanup(dest)
@@ -256,6 +312,7 @@ def main():
     queue = collect(args.indir)
     if not queue:
         sys.exit(f"error: no files in {args.indir}")
+    log(f"{len(queue)} input file(s), {human(sum(os.path.getsize(p) for p in queue))} total")
 
     images = []
     skipped = []
@@ -272,19 +329,21 @@ def main():
             log(f"{os.path.basename(path)}: {kind}")
 
             if kind in ("zip", "tar", "gzip", "xz"):
+                log(f"  expanding {kind} archive ({human(os.path.getsize(path))})")
                 out = expand_archive(path, kind, archivedir)
                 next_queue.extend(collect(out))
                 continue
             if kind == "sparse":
                 stem = sanitize(os.path.splitext(os.path.basename(path))[0])
                 raw = os.path.join(rawdir, stem + ".raw")
+                log(f"  expanding sparse image ({human(os.path.getsize(path))})")
                 try:
                     unsparse(path, raw)
                 except ValueError as exc:
                     skipped.append((path, f"sparse: {exc}"))
                     continue
                 fs = detect(raw)
-                log(f"  sparse -> {os.path.basename(raw)} ({os.path.getsize(raw)} bytes), fs={fs}")
+                log(f"  sparse -> {os.path.basename(raw)} ({human(os.path.getsize(raw))}), fs={fs}")
                 path, kind = raw, fs
                 stem = sanitize(os.path.splitext(os.path.basename(path))[0])
             else:
@@ -297,7 +356,7 @@ def main():
             dest = os.path.join(work, stem)
             if os.path.isdir(dest):
                 shutil.rmtree(dest)
-            log(f"  unpacking {kind} -> {dest}")
+            log(f"unpacking {kind} image ({human(os.path.getsize(path))}) -> {dest}")
             if not extract(path, kind, dest):
                 skipped.append((path, f"{kind}: extraction failed"))
                 continue
