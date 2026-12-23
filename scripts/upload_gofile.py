@@ -159,9 +159,6 @@ class MultipartBody:
             if not data:
                 self._stage = 2
                 data = self.trailer
-        elif self._stage == 2:
-            data = self.trailer
-            self._stage = 3
         else:
             data = b""
         self.sent += len(data)

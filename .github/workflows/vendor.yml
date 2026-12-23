@@ -105,12 +105,16 @@ jobs:
             # cryptg makes Telethon's AES fast; fall back to pure Python if it has no wheel.
             .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2" cryptg \
               || .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2"
+            .venv/bin/python -c "import cryptg; print('cryptg available')" \
+              || echo "cryptg not installed; Telethon will use pure-python AES"
             echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           else
             python3 -m pip install --quiet --disable-pip-version-check \
               --break-system-packages "telethon>=1.36,<2" cryptg \
               || python3 -m pip install --quiet --disable-pip-version-check \
                 --break-system-packages "telethon>=1.36,<2"
+            python3 -c "import cryptg; print('cryptg available')" \
+              || echo "cryptg not installed; Telethon will use pure-python AES"
           fi
 
       - name: Download the post
@@ -243,6 +247,30 @@ jobs:
           set -e
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
+
+      - name: Verify build-generated files are excluded
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          import sys
+          sys.path.insert(0, "scripts")
+          from gen_vendor import is_build_generated
+
+          root = os.path.join("out", os.environ["VENDOR_DIR"], "proprietary")
+          bad = []
+          for base, _dirs, files in os.walk(root):
+              for name in files:
+                  full = os.path.join(base, name)
+                  rel = os.path.relpath(full, root).replace(os.sep, "/")
+                  if is_build_generated(rel):
+                      bad.append(rel)
+          if bad:
+              for path in bad:
+                  print(f"::error file={os.environ['VENDOR_DIR']}::build-generated file in output: {path}")
+              raise SystemExit(1)
+          print("verified: no build-generated vendor/odm files in the output tree")
+          PY
 
       - name: Upload extracted partition images to gofile
         env:
