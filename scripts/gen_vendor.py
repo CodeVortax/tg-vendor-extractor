@@ -38,6 +38,27 @@ PARTITION_PROP_ORDER = ("vendor", "device_specific", "product_specific", "system
 
 ET_DYN = 3
 
+# Files that the Android build generates itself for vendor/ and odm/. Copying
+# them out of the stock image makes the prebuilt tree clash with the build
+# rules and duplicates generated metadata, so they are skipped and reported.
+GENERATED_PARTITIONS = ("vendor", "odm")
+
+
+def is_build_generated(blob_path):
+    """Return True for vendor/odm files that the build generates itself."""
+    partition, sep, rest = blob_path.partition("/")
+    if not sep or partition not in GENERATED_PARTITIONS:
+        return False
+    if rest in ("etc/group", "etc/passwd"):
+        return True
+    if rest.startswith("etc/fs_config_"):
+        return True
+    if rest.startswith("etc/selinux/"):
+        return True
+    if rest == "build.prop" or rest.endswith("/build.prop"):
+        return True
+    return False
+
 
 def log(msg):
     print(msg, flush=True)
@@ -385,12 +406,16 @@ def main():
     copy_files = []
     missing = []
     missing_optional = []
+    skipped_generated = []
     symlink_notes = []
     symlinked = []
     started = last_report = time.monotonic()
 
     def take(blob_path, src_on_disk):
         """Copy one blob into the tree and append its module."""
+        if is_build_generated(blob_path):
+            skipped_generated.append(blob_path)
+            return
         if blob_path in copied:
             return
         dest = os.path.join(proprietary, blob_path)
@@ -411,23 +436,28 @@ def main():
         modules.append(mod)
 
     for index, entry in enumerate(entries, 1):
-        found, was_link = locate(entry, roots)
-        if not found:
-            (missing_optional if entry.optional else missing).append(entry.path)
+        if is_build_generated(entry.path):
+            skipped_generated.append(entry.path)
         else:
-            if was_link:
-                symlink_notes.append(f"{entry.path} (list entry is a symlink; stored as a regular file)")
-            take(entry.path, found)
+            found, was_link = locate(entry, roots)
+            if not found:
+                (missing_optional if entry.optional else missing).append(entry.path)
+            else:
+                if was_link:
+                    symlink_notes.append(f"{entry.path} (list entry is a symlink; stored as a regular file)")
+                take(entry.path, found)
 
-            link = entry.extras.get("SYMLINK")
-            if link:
-                link_path = resolve_link(entry, link)
-                target = os.path.join(proprietary, entry.path)
-                if link_path and link_path not in copied and os.path.isfile(target):
-                    # Materialise the link target so both paths exist. Nothing is
-                    # invented: the bytes are exactly the blob's bytes.
-                    take(link_path, target)
-                    symlinked.append(f"{link_path} -> {entry.path}")
+                link = entry.extras.get("SYMLINK")
+                if link:
+                    link_path = resolve_link(entry, link)
+                    target = os.path.join(proprietary, entry.path)
+                    if link_path and is_build_generated(link_path):
+                        skipped_generated.append(link_path)
+                    elif link_path and link_path not in copied and os.path.isfile(target):
+                        # Materialise the link target so both paths exist. Nothing is
+                        # invented: the bytes are exactly the blob's bytes.
+                        take(link_path, target)
+                        symlinked.append(f"{link_path} -> {entry.path}")
 
         # Progress every 200 entries and at least every 10 seconds, so a long
         # list never looks hung.
@@ -437,8 +467,8 @@ def main():
             log(
                 f"  [{index}/{len(entries)}] {index * 100 // len(entries)}% "
                 f"copied {len(copied)}, modules {len(modules)}, "
-                f"copy-files {len(copy_files)}, missing {len(missing) + len(missing_optional)} "
-                f"({int(now - started)}s)"
+                f"copy-files {len(copy_files)}, missing {len(missing) + len(missing_optional)}, "
+                f"skipped {len(set(skipped_generated))} ({int(now - started)}s)"
             )
 
     with open(os.path.join(outdir, "Android.bp"), "w", encoding="utf-8") as fh:
@@ -453,8 +483,10 @@ def main():
 
     write("missing-required.txt", missing)
     write("missing-optional.txt", missing_optional)
+    write("skipped-generated.txt", skipped_generated)
     write("symlinks.txt", symlink_notes + symlinked)
 
+    skipped_generated = sorted(set(skipped_generated))
     total_bytes = sum(os.path.getsize(p) for p in copied.values())
     summary = [
         f"## {args.device} vendor extraction",
@@ -466,9 +498,14 @@ def main():
         f"- PRODUCT_COPY_FILES entries: {len(copy_files)}",
         f"- Required blobs missing: {len(missing)}",
         f"- Optional blobs missing: {len(missing_optional)}",
+        f"- Generated files skipped: {len(skipped_generated)}",
         f"- Symlink entries: {len(set(symlink_notes + symlinked))}",
         "",
     ]
+    if skipped_generated:
+        summary += ["### Skipped build-generated files", ""] + [
+            f"- `{m}`" for m in skipped_generated
+        ] + [""]
     if missing:
         summary += ["### Missing required blobs", ""] + [f"- `{m}`" for m in sorted(missing)] + [""]
     if missing_optional:
@@ -477,7 +514,9 @@ def main():
         fh.write("\n".join(summary).rstrip() + "\n")
 
     log(f"blobs: {len(copied)}, modules: {len(modules)}, copy-files: {len(copy_files)}")
-    log(f"missing required: {len(missing)}, missing optional: {len(missing_optional)}")
+    log(f"missing required: {len(missing)}, missing optional: {len(missing_optional)}, "
+        f"skipped generated: {len(skipped_generated)}")
+    log(f"skipped generated files: {', '.join(skipped_generated) if skipped_generated else 'none'}")
     # The full lists are in the report files; keep the log readable.
     for label, items in (("required", missing), ("optional", missing_optional)):
         for item in sorted(items)[:20]:
@@ -485,6 +524,11 @@ def main():
         if len(items) > 20:
             log(f"  ... {len(items) - 20} more missing ({label}), see "
                 f"{os.path.join(args.reportdir, 'missing-' + label + '.txt')}")
+    for item in skipped_generated[:20]:
+        log(f"  skipped generated: {item}")
+    if len(skipped_generated) > 20:
+        log(f"  ... {len(skipped_generated) - 20} more skipped generated, see "
+            f"{os.path.join(args.reportdir, 'skipped-generated.txt')}")
 
     if missing and args.fail_on_missing:
         print("error: required blobs are missing from the image", file=sys.stderr)

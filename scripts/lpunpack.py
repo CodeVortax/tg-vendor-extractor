@@ -106,29 +106,38 @@ def read_geometry(data):
     }
 
 
-def parse_with_layout(data, start, layout):
+def parse_with_layout(data, start, layout, reasons=None):
+    def reject(message):
+        if reasons is not None:
+            reasons.append(message)
+        return None
+
     lay = LAYOUTS[layout]
     if start + lay["min_header"] > len(data):
-        return None
+        return reject("header outside the read buffer")
     magic, major, minor, header_size = struct.unpack_from("<IHHI", data, start)
     if magic != HEADER_MAGIC:
         return None
-    if header_size < lay["min_header"] or header_size > 4096:
-        return None
+    if header_size < lay["min_header"] or header_size > 65536 or start + header_size > len(data):
+        return reject(f"bad header_size {header_size}")
     tables_size = struct.unpack_from("<I", data, start + lay["tables_size"])[0]
-    if tables_size > (4 << 20):
-        return None
+    if tables_size > (16 << 20):
+        return reject(f"bad tables_size {tables_size}")
 
     descs = {}
     for key in ("partitions", "extents", "groups", "block_devices"):
         off, num, entry = struct.unpack_from("<III", data, start + lay[key])
-        if entry != ENTRY_SIZES[key]:
-            return None
-        if num > 8192 or off > (4 << 20):
-            return None
+        expected = ENTRY_SIZES[key]
+        if entry < expected and not (num == 0 and entry == 0):
+            return reject(f"{key} entry_size {entry} < {expected}")
+        max_entries = 65536
+        if num > max_entries or off > (16 << 20):
+            return reject(f"{key} descriptor off={off} num={num} too large")
         if off + num * entry > tables_size + 8:
-            return None
-        descs[key] = (off, num, entry)
+            return reject(
+                f"{key} table off={off} num={num} entry={entry} exceeds tables_size={tables_size}"
+            )
+        descs[key] = (off, num, entry or expected)
 
     tables = start + header_size
 
@@ -136,16 +145,16 @@ def parse_with_layout(data, start, layout):
     partitions = []
     for index in range(num):
         pos = tables + base + index * entry
-        chunk = data[pos:pos + 52]
+        chunk = data[pos:pos + entry]
         if len(chunk) < 52:
-            return None
+            return reject(f"partition {index} truncated")
         raw = chunk[:36].split(b"\x00")[0]
         try:
             name = raw.decode("ascii")
         except UnicodeDecodeError:
-            return None
+            return reject(f"partition {index} name is not ascii")
         if not name or any(not (32 <= ord(c) < 127) for c in name):
-            return None
+            return reject(f"partition {index} has an invalid name")
         part = Partition()
         part.name = name
         part.attributes, part.first_extent_index, part.num_extents, part.group_index = (
@@ -157,35 +166,33 @@ def parse_with_layout(data, start, layout):
     extents = []
     for index in range(num):
         pos = tables + base + index * entry
-        chunk = data[pos:pos + 24]
+        chunk = data[pos:pos + entry]
         if len(chunk) < 24:
-            return None
+            return reject(f"extent {index} truncated")
         ext = Extent()
         ext.num_sectors, ext.target_type, ext.target_data, ext.target_source = struct.unpack(
-            "<QIQI", chunk
+            "<QIQI", chunk[:24]
         )
-        if ext.target_type not in (TARGET_ZERO, TARGET_LINEAR):
-            return None
         extents.append(ext)
 
     base, num, entry = descs["block_devices"]
     devices = []
     for index in range(num):
         pos = tables + base + index * entry
-        chunk = data[pos:pos + 64]
+        chunk = data[pos:pos + entry]
         if len(chunk) < 64:
-            return None
+            return reject(f"block device {index} truncated")
         first_logical_sector = struct.unpack_from("<Q", chunk, 0)[0]
         size = struct.unpack_from("<Q", chunk, 16)[0]
         devices.append({"first_logical_sector": first_logical_sector, "size": size})
 
     for part in partitions:
         end = part.first_extent_index + part.num_extents
-        if part.num_extents == 0 or end > len(extents):
-            return None
+        if end > len(extents):
+            return reject(f"partition {part.name} references extents beyond the table")
         for ext in extents[part.first_extent_index:end]:
             if ext.target_type == TARGET_LINEAR and ext.target_source >= len(devices):
-                return None
+                return reject(f"partition {part.name} references a missing block device")
 
     return {
         "layout": layout,
@@ -219,12 +226,17 @@ def parse_metadata(data):
         starts.append(off)
 
     seen = set()
+    reported = 0
+    magic_bytes = struct.pack("<I", HEADER_MAGIC)
     for start in starts:
         if start in seen:
             continue
         seen.add(start)
+        if data[start:start + 4] != magic_bytes:
+            continue
         for layout in ("sha256", "crc32"):
-            parsed = parse_with_layout(data, start, layout)
+            reasons = []
+            parsed = parse_with_layout(data, start, layout, reasons)
             if parsed and parsed["partitions"]:
                 log(
                     f"metadata at {start}: {parsed['layout']} header, "
@@ -233,6 +245,25 @@ def parse_metadata(data):
                     f"{len(parsed['devices'])} device(s)"
                 )
                 return parsed
+            if parsed and not parsed["partitions"]:
+                reasons.append("metadata has no partitions")
+            if reasons and reported < 12:
+                reported += 1
+                log(f"  candidate header at {start} ({layout}): {'; '.join(reasons)}")
+
+    # No usable metadata. Leave enough diagnostics in the workflow log to see
+    # what the image actually contains without downloading it again.
+    positions = []
+    pos = data.find(magic_bytes)
+    while pos >= 0 and len(positions) < 20:
+        positions.append(pos)
+        pos = data.find(magic_bytes, pos + 1)
+    log(f"header magic 0x{HEADER_MAGIC:08x} found at offsets: "
+        f"{positions if positions else 'none'}")
+    if geometry:
+        primary = RESERVED_BYTES + 2 * GEOMETRY_SIZE
+        chunk = data[primary:primary + 64]
+        log(f"bytes at expected primary metadata {primary}: {chunk.hex(' ')}")
     return None
 
 

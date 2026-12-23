@@ -26,10 +26,14 @@ The only trigger is `workflow_dispatch`, so nothing runs on its own.
 4. Clones `CodeVortax/android_device_realme_RE58BC` and reads
    `proprietary-files.txt`.
 5. Checks the build fingerprints of the extracted odm/vendor/product/system_ext
-   trees against `RMX3830` / `RE58BC`, and compares the vendor fingerprint with
-   the earlier firmware (`compare_post`, default `cheipos/3512`) when given.
+   (and oem, when present) trees against `RMX3830` / `RE58BC`, and compares the
+   vendor fingerprint with the earlier firmware (`compare_post`, default
+   `cheipos/3512`) when given.
 6. Copies every listed blob that actually exists in the image into
-   `proprietary/<path>` and generates:
+   `proprietary/<path>`, except files the Android build generates itself:
+   `vendor`/`odm` `etc/group`, `etc/passwd`, `etc/fs_config_*`,
+   `etc/selinux/*` and `build.prop`. Those are reported as skipped and never
+   pushed. It generates:
    - `Android.bp` — `cc_prebuilt_library_shared` / `cc_prebuilt_binary` for ELF,
      `prebuilt_etc`, `prebuilt_firmware`, `sh_binary`, `android_app_import` for
      the rest, with the install partition taken from the blob's path.
@@ -41,7 +45,8 @@ The only trigger is `workflow_dispatch`, so nothing runs on its own.
    Links, folder codes and guest tokens are never printed or put in job
    summaries, notices or artifacts of this public repository.
 8. Writes a report (`missing-required.txt`, `missing-optional.txt`,
-   `symlinks.txt`, `summary.md`) to the job summary and as an artifact.
+   `skipped-generated.txt`, `symlinks.txt`, `summary.md`) to the job summary
+   and as an artifact.
 9. Commits and pushes the tree (and `gofile-links.md` when present) to
    `CodeVortax/vendor_realme_RE58BC`.
 10. Deletes downloaded archives, `super.img`, extracted partition images and
@@ -95,7 +100,8 @@ with an error naming the missing required secret.
   `GOFILE_TOKEN` secret if the links have to last.
 - **Telegram downloads.** `scripts/tg_download.py` splits large files into
   512 KiB ranges and downloads them over several connections in parallel
-  (`--connections`, 8 by default); the workflow also installs `cryptg`.
+  (`--connections`, 8 by default), and downloads multiple files at the same time
+  (`--file-concurrency`, 3 by default); the workflow also installs `cryptg`.
 - Symlink entries (`;SYMLINK=...`) are materialised as a copy of the blob, so
   both paths exist. Git stores identical content once, so this costs little.
 - `*_dlkm` paths go through `PRODUCT_COPY_FILES`, since Soong has no install

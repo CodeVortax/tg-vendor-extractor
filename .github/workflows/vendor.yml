@@ -208,13 +208,13 @@ jobs:
               *_b) base="${base%_b}" ;;
             esac
             case "$base" in
-              odm|vendor|product|system_ext)
+              odm|vendor|product|system_ext|oem)
                 args+=(--part "$name=${dir%/}")
                 ;;
             esac
           done
           if [ ${#args[@]} -eq 0 ]; then
-            echo "::error::no extracted odm/vendor/product/system_ext tree found"
+            echo "::error::no extracted odm/vendor/product/system_ext/oem tree found"
             exit 1
           fi
           python3 scripts/check_fingerprint.py "${args[@]}" --require \
@@ -293,7 +293,7 @@ jobs:
               *_b) base="${base%_b}" ;;
             esac
             case "$base" in
-              odm|vendor|product|system_ext)
+              odm|vendor|product|system_ext|oem)
                 args+=(--part "$name=${dir%/}")
                 ;;
             esac
@@ -308,13 +308,13 @@ jobs:
           python3 scripts/check_fingerprint.py "${args[@]}" "${compare_args[@]}" \
             --require --json work/fingerprint-compare.json
 
-      - name: Report missing files
+      - name: Report missing and skipped files
         if: always()
         run: |
           {
-            echo "## Missing files"
+            echo "## Missing and skipped files"
             echo
-            for f in work/report/missing-required.txt work/report/missing-optional.txt; do
+            for f in work/report/missing-required.txt work/report/missing-optional.txt work/report/skipped-generated.txt; do
               [ -f "$f" ] || continue
               label="$(basename "$f" .txt)"
               if [ -s "$f" ]; then

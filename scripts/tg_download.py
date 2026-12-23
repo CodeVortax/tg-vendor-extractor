@@ -163,16 +163,18 @@ async def _download_parallel(client, session_str, api_id, api_hash, message, tar
         fh.truncate(size)
 
     progress = [0] * conns
-    extra = []
+    workers = []
     try:
-        for _ in range(conns - 1):
+        # Dedicated connections for this file: files may be downloaded
+        # concurrently, so none of them may share the metadata client's sender.
+        for _ in range(conns):
             wc = TelegramClient(
                 StringSession(session_str), api_id, api_hash,
                 connection_retries=10, request_retries=10,
             )
             await wc.connect()
-            extra.append(wc)
-        clients = [client] + extra
+            workers.append(wc)
+        clients = workers
 
         ranges = []
         next_chunk = 0
@@ -234,7 +236,7 @@ async def _download_parallel(client, session_str, api_id, api_hash, message, tar
 
         if fallback is not None:
             log(f"  {label}: {fallback}; falling back to the single-connection downloader")
-            return await client.download_media(
+            return await workers[0].download_media(
                 message, file=target, progress_callback=Progress(label)
             )
 
@@ -248,7 +250,7 @@ async def _download_parallel(client, session_str, api_id, api_hash, message, tar
             f"over {conns} connections")
         return target
     finally:
-        for wc in extra:
+        for wc in workers:
             try:
                 await wc.disconnect()
             except Exception:  # noqa: BLE001 - best effort cleanup
@@ -256,7 +258,7 @@ async def _download_parallel(client, session_str, api_id, api_hash, message, tar
 
 
 async def download(channel, msg_id, outdir, scan_window=0, match=None,
-                   group_by_album=True, connections=8):
+                   group_by_album=True, connections=8, file_concurrency=3):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
@@ -343,30 +345,42 @@ async def download(channel, msg_id, outdir, scan_window=0, match=None,
         planned = sum(getattr(m.document or m.photo, "size", 0) for m in media)
         log(f"{len(media)} file(s) to download, about {human(planned)} in total")
 
-        downloaded = []
-        for index, msg in enumerate(media, 1):
-            name = document_name(msg) if msg.document else None
-            target = os.path.join(outdir, name) if name else outdir
-            size = getattr(msg.document or msg.photo, "size", 0)
-            log(f"[{index}/{len(media)}] downloading {name or 'unnamed'} ({human(size)})")
-            if msg.document and connections > 1 and size >= MIN_PARALLEL_SIZE:
-                path = await _download_parallel(
-                    client, session_str, api_id, api_hash, msg, target,
-                    connections, name or f"message {msg.id}",
-                )
-            else:
-                path = await client.download_media(
-                    msg, file=target, progress_callback=Progress(name or f"message {msg.id}")
-                )
-            if not path:
-                log(f"[{index}/{len(media)}] no file returned for message {msg.id}, skipping")
-                continue
-            path = os.path.abspath(path)
-            actual = os.path.getsize(path)
-            downloaded.append(
-                {"path": path, "name": os.path.basename(path), "size": actual, "message_id": msg.id}
-            )
-            log(f"[{index}/{len(media)}] done: {os.path.basename(path)} ({human(actual)}) from message {msg.id}")
+        sem = asyncio.Semaphore(max(1, file_concurrency))
+
+        async def fetch(index, msg):
+            async with sem:
+                name = document_name(msg) if msg.document else None
+                target = os.path.join(outdir, name) if name else outdir
+                size = getattr(msg.document or msg.photo, "size", 0)
+                log(f"[{index}/{len(media)}] downloading {name or 'unnamed'} ({human(size)})")
+                if msg.document and connections > 1 and size >= MIN_PARALLEL_SIZE:
+                    path = await _download_parallel(
+                        client, session_str, api_id, api_hash, msg, target,
+                        connections, name or f"message {msg.id}",
+                    )
+                else:
+                    path = await client.download_media(
+                        msg, file=target, progress_callback=Progress(name or f"message {msg.id}")
+                    )
+                if not path:
+                    log(f"[{index}/{len(media)}] no file returned for message {msg.id}, skipping")
+                    return None
+                path = os.path.abspath(path)
+                actual = os.path.getsize(path)
+                log(f"[{index}/{len(media)}] done: {os.path.basename(path)} ({human(actual)}) from message {msg.id}")
+                return {"path": path, "name": os.path.basename(path), "size": actual,
+                        "message_id": msg.id}
+
+        tasks = [asyncio.create_task(fetch(index, msg))
+                 for index, msg in enumerate(media, 1)]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        downloaded = [item for item in results if item]
 
         if not downloaded:
             sys.exit(f"error: message {channel}/{msg_id} has no downloadable media")
@@ -385,6 +399,8 @@ def main():
     ap.add_argument("--no-album", action="store_true", help="do not follow album siblings")
     ap.add_argument("--connections", type=int, default=8, metavar="N",
                     help="parallel Telegram connections per file (default 8, 1 disables)")
+    ap.add_argument("--file-concurrency", type=int, default=3, metavar="N",
+                    help="number of files to download at the same time (default 3)")
     args = ap.parse_args()
 
     channel, msg_id = parse_post(args.post)
@@ -394,7 +410,8 @@ def main():
         download(channel, msg_id, args.out,
                  scan_window=args.scan, match=args.match or None,
                  group_by_album=not args.no_album,
-                 connections=max(1, args.connections))
+                 connections=max(1, args.connections),
+                 file_concurrency=max(1, args.file_concurrency))
     )
 
     manifest = {"post": f"{channel}/{msg_id}", "files": downloaded}
