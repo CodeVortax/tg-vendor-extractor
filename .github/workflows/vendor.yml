@@ -7,7 +7,15 @@ on:
       post:
         description: "Telegram post to extract (<channel>/<message_id>)"
         type: string
-        default: "cheipos/3512"
+        default: "updategsichat/119984"
+      scan_window:
+        description: "Scan this many messages either side of post for split archive parts (0 disables)"
+        type: number
+        default: 300
+      scan_match:
+        description: "Filename glob for split archive parts found by scanning"
+        type: string
+        default: "super.7z.*"
       device_branch:
         description: "Branch of CodeVortax/android_device_realme_RE58BC"
         type: string
@@ -16,6 +24,10 @@ on:
         description: "Branch to push in CodeVortax/vendor_realme_RE58BC (empty = its default branch)"
         type: string
         default: ""
+      compare_post:
+        description: "Earlier firmware post whose vendor fingerprint is compared (empty = skip)"
+        type: string
+        default: "cheipos/3512"
       fail_on_missing:
         description: "Fail instead of pushing when a required blob is missing"
         type: boolean
@@ -25,7 +37,7 @@ on:
         type: boolean
         default: false
       upload_gofile:
-        description: "Also upload the tree to gofile.io and print a download link"
+        description: "Also pack and upload the vendor tree to gofile.io (links are never printed)"
         type: boolean
         default: false
 
@@ -41,6 +53,7 @@ env:
   VENDOR_DIR: vendor/realme/RE58BC
   DEVICE_REPO: CodeVortax/android_device_realme_RE58BC
   TARGET_REPO: CodeVortax/vendor_realme_RE58BC
+  TG_CONNECTIONS: "8"
   PYTHONUNBUFFERED: "1"
 
 jobs:
@@ -48,7 +61,7 @@ jobs:
     # The env context is not available in a job name; keep it to inputs.
     name: Extract ${{ inputs.post }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
       - name: Check out the extractor
@@ -83,17 +96,21 @@ jobs:
       - name: Install tools and Telethon
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends e2fsprogs erofs-utils cpio
+          sudo apt-get install -y -qq --no-install-recommends e2fsprogs erofs-utils cpio p7zip-full
           # simg2img is nice to have; unpack_image.py can expand sparse images itself.
           sudo apt-get install -y -qq --no-install-recommends android-sdk-libsparse-utils \
             || echo "simg2img not packaged here, the built-in sparse converter will be used"
           # A venv keeps pip away from the PEP 668 protected system python.
           if python3 -m venv .venv; then
-            .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2"
+            # cryptg makes Telethon's AES fast; fall back to pure Python if it has no wheel.
+            .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2" cryptg \
+              || .venv/bin/pip install --quiet --disable-pip-version-check "telethon>=1.36,<2"
             echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
           else
             python3 -m pip install --quiet --disable-pip-version-check \
-              --break-system-packages "telethon>=1.36,<2"
+              --break-system-packages "telethon>=1.36,<2" cryptg \
+              || python3 -m pip install --quiet --disable-pip-version-check \
+                --break-system-packages "telethon>=1.36,<2"
           fi
 
       - name: Download the post
@@ -102,10 +119,64 @@ jobs:
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
           POST: ${{ inputs.post }}
-        run: python3 scripts/tg_download.py --post "$POST" --out download
+          SCAN: ${{ inputs.scan_window }}
+          MATCH: ${{ inputs.scan_match }}
+        run: |
+          set -eu
+          args=()
+          if [ "${SCAN:-0}" != "0" ]; then
+            args+=(--scan "$SCAN" --match "$MATCH")
+          fi
+          python3 scripts/tg_download.py --post "$POST" --out download \
+            --connections "${TG_CONNECTIONS:-8}" "${args[@]}"
 
-      - name: Unpack the vendor image (sparse / ext4 / erofs)
-        run: python3 scripts/unpack_image.py --in download --out work/images
+      - name: Extract split 7z archives
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=(download/*.7z.001)
+          if [ ${#parts[@]} -eq 0 ]; then
+            echo "no .7z.001 in download; continuing with the downloaded files as-is"
+            exit 0
+          fi
+          mkdir -p work/archives
+          for part in "${parts[@]}"; do
+            echo "extracting $(basename "$part")"
+            7z x -y -o"$PWD/work/archives" "$part" | tail -n 20
+          done
+          echo "largest extracted files:"
+          find work/archives -type f -printf '%s %p\n' | sort -nr | head -n 20
+          rm -rf download
+          echo "removed the downloaded archive parts to save disk space"
+
+      - name: Unpack logical partitions from super.img
+        run: |
+          set -euo pipefail
+          if [ ! -d work/archives ]; then
+            echo "no archive was extracted; leaving images for unpack_image.py"
+            exit 0
+          fi
+          super_img="$(find work/archives -type f -name 'super*.img' -print -quit)"
+          if [ -z "$super_img" ]; then
+            echo "::error::no super.img found in the extracted archives"
+            find work/archives -type f | head -n 30
+            exit 1
+          fi
+          echo "found $(basename "$super_img") ($(du -h "$super_img" | cut -f1))"
+          python3 scripts/lpunpack.py --image "$super_img" --out work/partitions \
+            --exclude system --exclude system_a --exclude system_b \
+            --remove-source \
+            --json work/partitions.json
+          rm -rf work/archives
+
+      - name: Unpack partition images (sparse / ext4 / erofs)
+        run: |
+          set -euo pipefail
+          if [ -f work/partitions.json ]; then
+            python3 scripts/unpack_image.py --in work/partitions --out work/images
+          else
+            python3 scripts/unpack_image.py --in download --out work/images
+          fi
 
       - name: Fetch proprietary-files.txt from the device tree
         env:
@@ -123,6 +194,32 @@ jobs:
           test -f device-tree/proprietary-files.txt \
             || { echo "::error::$DEVICE_REPO has no proprietary-files.txt"; exit 1; }
           echo "proprietary-files.txt: $(wc -l < device-tree/proprietary-files.txt) lines"
+
+      - name: Check build fingerprints
+        run: |
+          set -euo pipefail
+          args=()
+          for dir in work/images/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            base="$name"
+            case "$base" in
+              *_a) base="${base%_a}" ;;
+              *_b) base="${base%_b}" ;;
+            esac
+            case "$base" in
+              odm|vendor|product|system_ext)
+                args+=(--part "$name=${dir%/}")
+                ;;
+            esac
+          done
+          if [ ${#args[@]} -eq 0 ]; then
+            echo "::error::no extracted odm/vendor/product/system_ext tree found"
+            exit 1
+          fi
+          python3 scripts/check_fingerprint.py "${args[@]}" --require \
+            --expect-model RMX3830 --expect-device RE58BC \
+            --json work/fingerprint-new.json
 
       - name: Build vendor/realme/RE58BC
         id: build
@@ -146,6 +243,70 @@ jobs:
           set -e
           echo "status=$status" >> "$GITHUB_OUTPUT"
           exit "$status"
+
+      - name: Upload extracted partition images to gofile
+        env:
+          # Optional: a gofile account token. Unset means an anonymous upload.
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f work/partitions.json ]; then
+            echo "no dynamic partitions manifest; skipping gofile partition upload"
+            exit 0
+          fi
+          args=()
+          if [ -n "${GOFILE_TOKEN:-}" ]; then
+            echo "::add-mask::$GOFILE_TOKEN"
+            args=(--token-env GOFILE_TOKEN)
+          fi
+          python3 scripts/upload_partitions.py \
+            --manifest work/partitions.json \
+            --out work/private/gofile-links.md \
+            --source "t.me/${{ inputs.post }}" \
+            "${args[@]}"
+
+      - name: Download earlier firmware for fingerprint comparison
+        if: inputs.compare_post != ''
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          COMPARE_POST: ${{ inputs.compare_post }}
+        run: |
+          set -euo pipefail
+          python3 scripts/tg_download.py --post "$COMPARE_POST" --out compare/download \
+            --connections "${TG_CONNECTIONS:-8}"
+          python3 scripts/unpack_image.py --in compare/download --out compare/images
+          rm -rf compare/download
+
+      - name: Compare fingerprints with earlier vendor image
+        if: inputs.compare_post != ''
+        run: |
+          set -euo pipefail
+          args=()
+          for dir in work/images/*/; do
+            [ -d "$dir" ] || continue
+            name="$(basename "$dir")"
+            base="$name"
+            case "$base" in
+              *_a) base="${base%_a}" ;;
+              *_b) base="${base%_b}" ;;
+            esac
+            case "$base" in
+              odm|vendor|product|system_ext)
+                args+=(--part "$name=${dir%/}")
+                ;;
+            esac
+          done
+          compare_args=()
+          vendor_dir="$(find compare/images -maxdepth 1 -mindepth 1 -type d -name 'vendor*' -print -quit)"
+          if [ -n "$vendor_dir" ]; then
+            compare_args=(--compare-part "vendor=$vendor_dir")
+          else
+            echo "no extracted vendor directory from earlier firmware; comparison skipped"
+          fi
+          python3 scripts/check_fingerprint.py "${args[@]}" "${compare_args[@]}" \
+            --require --json work/fingerprint-compare.json
 
       - name: Report missing files
         if: always()
@@ -178,40 +339,24 @@ jobs:
             | xargs -r echo "blobs on disk:"
 
       - name: Upload the tree to gofile.io
-        id: gofile
         if: success() && inputs.upload_gofile
         env:
           # Optional: a gofile account token. Unset means an anonymous upload.
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
-          POST: ${{ inputs.post }}
         run: |
-          set -eu
-          args=""
+          set -euo pipefail
+          args=()
           if [ -n "${GOFILE_TOKEN:-}" ]; then
             echo "::add-mask::$GOFILE_TOKEN"
-            args="--token-env GOFILE_TOKEN"
+            args=(--token-env GOFILE_TOKEN)
           fi
+          mkdir -p work/gofile
           python3 scripts/upload_gofile.py \
             --path "out/$VENDOR_DIR" \
             --path work/report \
             --name "vendor-realme-RE58BC-$(date -u +%Y%m%d-%H%M)" \
-            --json work/report/gofile.json \
-            --workdir work/gofile $args
-
-          link="$(python3 -c 'import json;print(json.load(open("work/report/gofile.json")).get("link",""))')"
-          folder="$(python3 -c 'import json;print(json.load(open("work/report/gofile.json")).get("folder",""))')"
-          echo "link=$link" >> "$GITHUB_OUTPUT"
-          echo "folder=$folder" >> "$GITHUB_OUTPUT"
-          if [ -n "$link" ]; then
-            echo "::notice title=gofile download::$link"
-            {
-              echo "### gofile download"
-              echo
-              echo "- $link"
-              if [ -n "$folder" ]; then echo "- all parts: $folder"; fi
-              echo "- anonymous gofile links expire after a period of inactivity"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+            --json work/gofile/result.json \
+            --workdir work/gofile "${args[@]}"
 
       - name: Upload the report
         if: always()
@@ -250,6 +395,9 @@ jobs:
           # replaced wholesale so stale blobs cannot survive a rerun.
           rm -rf proprietary
           cp -a "$GITHUB_WORKSPACE/out/$VENDOR_DIR/." .
+          if [ -f "$GITHUB_WORKSPACE/work/private/gofile-links.md" ]; then
+            cp "$GITHUB_WORKSPACE/work/private/gofile-links.md" gofile-links.md
+          fi
           git add -A
 
           if git diff --cached --quiet; then
@@ -280,7 +428,10 @@ jobs:
             elif [ "${{ job.status }}" = "success" ]; then
               echo "- pushed to https://github.com/$TARGET_REPO"
             fi
-            if [ -n "${{ steps.gofile.outputs.link }}" ]; then
-              echo "- gofile download: ${{ steps.gofile.outputs.link }}"
-            fi
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Delete intermediate files
+        if: always()
+        run: |
+          rm -rf download compare work/archives work/partitions work/partitions.json \
+            work/images work/gofile work/private

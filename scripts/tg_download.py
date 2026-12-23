@@ -25,6 +25,14 @@ def human(size):
     return f"{size:.1f} GiB"
 
 
+CHUNK_SIZE = 512 * 1024  # Telegram's maximum GetFile length
+MIN_PARALLEL_SIZE = 4 * 1024 * 1024
+
+
+class _Fallback(Exception):
+    """Fall back to Telethon's regular downloader (e.g. on a CDN redirect)."""
+
+
 class Progress:
     """Report transfer progress often enough to prove the job is alive."""
 
@@ -92,7 +100,163 @@ def has_media(message):
     return bool(getattr(message, "document", None) or getattr(message, "photo", None))
 
 
-async def download(channel, msg_id, outdir):
+async def _download_range(wc, info, sender, path, start, end, total, idx, progress, label):
+    """Download one contiguous byte range with repeated GetFile requests."""
+    from telethon import errors
+    from telethon.tl import functions, types
+
+    offset = start
+    while offset < end:
+        result = None
+        last_error = None
+        for attempt in range(1, 6):
+            request = functions.upload.GetFileRequest(
+                info.location, offset=offset, limit=CHUNK_SIZE
+            )
+            try:
+                result = await wc._call(sender, request)
+                break
+            except errors.FloodWaitError as exc:
+                last_error = exc
+                wait = max(int(getattr(exc, "seconds", 0)), 1)
+                log(f"  {label}: flood wait {wait}s at {human(offset)}")
+                await asyncio.sleep(wait)
+            except Exception as exc:  # noqa: BLE001 - retry transient network errors
+                last_error = exc
+                log(f"  {label}: {human(offset)} failed (attempt {attempt}/5): "
+                    f"{type(exc).__name__}: {str(exc)[:160]}")
+                await asyncio.sleep(min(2 * attempt, 10))
+        if result is None:
+            raise RuntimeError(f"download failed at {human(offset)}: {last_error}")
+        if isinstance(result, types.upload.FileCdnRedirect):
+            raise _Fallback("Telegram redirected the download to its CDN")
+        data = getattr(result, "bytes", b"") or b""
+        if not data:
+            if offset >= total:
+                break
+            raise RuntimeError(f"empty chunk at {human(offset)}")
+        take = data[: end - offset]
+        with open(path, "r+b") as fh:
+            fh.seek(offset)
+            fh.write(take)
+        offset += len(take)
+        progress[idx] += len(take)
+
+
+async def _download_parallel(client, session_str, api_id, api_hash, message, target,
+                             connections, label):
+    """Download a document over several parallel Telegram connections."""
+    from telethon import TelegramClient, utils
+    from telethon.sessions import StringSession
+
+    info = utils._get_file_info(message)
+    size = info.size or getattr(getattr(message, "document", None), "size", 0)
+    total_chunks = (size + CHUNK_SIZE - 1) // CHUNK_SIZE
+    conns = max(1, min(connections, total_chunks))
+    if conns <= 1 or not size:
+        return await client.download_media(
+            message, file=target, progress_callback=Progress(label)
+        )
+
+    log(f"  {label}: {conns} parallel connections, {human(size)} in {total_chunks} chunks")
+    with open(target, "wb") as fh:
+        fh.truncate(size)
+
+    progress = [0] * conns
+    extra = []
+    try:
+        for _ in range(conns - 1):
+            wc = TelegramClient(
+                StringSession(session_str), api_id, api_hash,
+                connection_retries=10, request_retries=10,
+            )
+            await wc.connect()
+            extra.append(wc)
+        clients = [client] + extra
+
+        ranges = []
+        next_chunk = 0
+        for idx in range(conns):
+            count = total_chunks // conns + (1 if idx < total_chunks % conns else 0)
+            start = next_chunk * CHUNK_SIZE
+            next_chunk += count
+            end = min(size, next_chunk * CHUNK_SIZE)
+            ranges.append((idx, start, end))
+
+        async def worker(idx, start, end):
+            wc = clients[idx]
+            sender = wc._sender
+            exported = False
+            if wc.session.dc_id != info.dc_id:
+                sender = await wc._borrow_exported_sender(info.dc_id)
+                exported = True
+            try:
+                await _download_range(
+                    wc, info, sender, target, start, end, size, idx, progress, label
+                )
+            finally:
+                if exported:
+                    await wc._return_exported_sender(sender)
+
+        started = time.monotonic()
+
+        async def monitor():
+            while True:
+                await asyncio.sleep(5)
+                current = sum(progress)
+                pct = int(current * 100 / size) if size else 0
+                speed = current / max(time.monotonic() - started, 0.001)
+                log(f"  {label}: {human(current)} / {human(size)} ({pct}%), "
+                    f"{human(speed)}/s, {conns} connections")
+
+        tasks = [asyncio.create_task(worker(idx, start, end))
+                 for idx, start, end in ranges]
+        monitor_task = asyncio.create_task(monitor())
+        fallback = None
+        try:
+            await asyncio.gather(*tasks)
+        except _Fallback as exc:
+            fallback = exc
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        finally:
+            monitor_task.cancel()
+            try:
+                await monitor_task
+            except asyncio.CancelledError:
+                pass
+
+        if fallback is not None:
+            log(f"  {label}: {fallback}; falling back to the single-connection downloader")
+            return await client.download_media(
+                message, file=target, progress_callback=Progress(label)
+            )
+
+        elapsed = max(time.monotonic() - started, 0.001)
+        done = sum(progress)
+        if done != size or os.path.getsize(target) != size:
+            raise RuntimeError(
+                f"{label}: incomplete download ({human(done)} of {human(size)})"
+            )
+        log(f"  {label}: done in {int(elapsed)}s, {human(size / elapsed)}/s "
+            f"over {conns} connections")
+        return target
+    finally:
+        for wc in extra:
+            try:
+                await wc.disconnect()
+            except Exception:  # noqa: BLE001 - best effort cleanup
+                pass
+
+
+async def download(channel, msg_id, outdir, scan_window=0, match=None,
+                   group_by_album=True, connections=8):
     from telethon import TelegramClient
     from telethon.sessions import StringSession
 
@@ -102,12 +266,14 @@ async def download(channel, msg_id, outdir):
     except ValueError:
         sys.exit("error: TG_API_ID is not an integer")
     del api_id_raw
+    session_str = env("TG_SESSION")
+    api_hash = env("TG_API_HASH")
 
     log(f"connecting to Telegram (api id {api_id})")
     client = TelegramClient(
-        StringSession(env("TG_SESSION")),
+        StringSession(session_str),
         api_id,
-        env("TG_API_HASH"),
+        api_hash,
         connection_retries=10,
         request_retries=10,
     )
@@ -128,7 +294,7 @@ async def download(channel, msg_id, outdir):
             sys.exit(f"error: message {channel}/{msg_id} not found (or not visible to this account)")
 
         messages = [message]
-        if getattr(message, "grouped_id", None):
+        if group_by_album and getattr(message, "grouped_id", None):
             # An album: grab the siblings so we do not miss an image or part file.
             log("message belongs to an album, collecting the other parts")
             lo, hi = msg_id - 10, msg_id + 10
@@ -139,6 +305,37 @@ async def download(channel, msg_id, outdir):
             ]
             if siblings:
                 messages = sorted(siblings, key=lambda m: m.id)
+
+        if scan_window:
+            # Split uploads (file.7z.001, .002, ...) are often separate messages
+            # rather than one album, so walk the neighbourhood and keep every
+            # document whose name matches.
+            import fnmatch
+
+            pattern = match or "*"
+            log(f"scanning messages {msg_id - scan_window}..{msg_id + scan_window} for {pattern!r}")
+            by_name = {}
+            for msg in messages:
+                if has_media(msg) and msg.document:
+                    name = document_name(msg)
+                    if name and fnmatch.fnmatch(name, pattern):
+                        by_name[name] = msg
+            wanted = list(range(max(1, msg_id - scan_window), msg_id + scan_window + 1))
+            found = 0
+            async for msg in client.iter_messages(entity, min_id=min(wanted) - 1,
+                                                  max_id=max(wanted) + 1):
+                if not (msg.document and has_media(msg)):
+                    continue
+                name = document_name(msg)
+                if not name or not fnmatch.fnmatch(name, pattern):
+                    continue
+                found += 1
+                if name in by_name and by_name[name].id != msg.id:
+                    log(f"  {name}: also in message {msg.id}, keeping message {by_name[name].id}")
+                    continue
+                by_name.setdefault(name, msg)
+            messages = [by_name[k] for k in sorted(by_name)]
+            log(f"matched {len(messages)} file(s) in the scan window")
 
         media = [m for m in messages if has_media(m)]
         if not media:
@@ -152,9 +349,15 @@ async def download(channel, msg_id, outdir):
             target = os.path.join(outdir, name) if name else outdir
             size = getattr(msg.document or msg.photo, "size", 0)
             log(f"[{index}/{len(media)}] downloading {name or 'unnamed'} ({human(size)})")
-            path = await client.download_media(
-                msg, file=target, progress_callback=Progress(name or f"message {msg.id}")
-            )
+            if msg.document and connections > 1 and size >= MIN_PARALLEL_SIZE:
+                path = await _download_parallel(
+                    client, session_str, api_id, api_hash, msg, target,
+                    connections, name or f"message {msg.id}",
+                )
+            else:
+                path = await client.download_media(
+                    msg, file=target, progress_callback=Progress(name or f"message {msg.id}")
+                )
             if not path:
                 log(f"[{index}/{len(media)}] no file returned for message {msg.id}, skipping")
                 continue
@@ -175,19 +378,34 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--post", default="cheipos/3512", help="<channel>/<message_id> or t.me URL")
     ap.add_argument("--out", default="download", help="output directory")
+    ap.add_argument("--scan", type=int, default=0, metavar="N",
+                    help="also take documents matching --match within N messages of the post")
+    ap.add_argument("--match", default="", metavar="GLOB",
+                    help="filename glob for --scan, e.g. 'super.7z.*'")
+    ap.add_argument("--no-album", action="store_true", help="do not follow album siblings")
+    ap.add_argument("--connections", type=int, default=8, metavar="N",
+                    help="parallel Telegram connections per file (default 8, 1 disables)")
     args = ap.parse_args()
 
     channel, msg_id = parse_post(args.post)
     os.makedirs(args.out, exist_ok=True)
 
-    downloaded = asyncio.run(download(channel, msg_id, args.out))
+    downloaded = asyncio.run(
+        download(channel, msg_id, args.out,
+                 scan_window=args.scan, match=args.match or None,
+                 group_by_album=not args.no_album,
+                 connections=max(1, args.connections))
+    )
 
     manifest = {"post": f"{channel}/{msg_id}", "files": downloaded}
     with open(os.path.join(args.out, "manifest.json"), "w", encoding="utf-8") as fh:
         json.dump(manifest, fh, indent=2)
     total = sum(f["size"] for f in downloaded)
     log(f"total: {len(downloaded)} file(s), {human(total)}")
+    for item in downloaded:
+        log(f"  {item['name']} ({human(item['size'])})")
+    return 0 if downloaded else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Pack build output into an archive and upload it to gofile.io.
 
-Prints the download link as soon as the upload is accepted, so a vendor tree
-can be fetched without waiting for (or instead of) a git push. A large archive
-is split into parts which are uploaded into one gofile folder.
+A large archive is split into parts which are uploaded into one gofile folder.
+Links, folder codes and guest tokens are never printed: pass ``--json`` if the
+caller needs them written somewhere private.
 
 A gofile account token is optional: pass the *name* of an environment variable
 that holds it (``--token-env GOFILE_TOKEN``). The token is never printed.
@@ -256,7 +256,7 @@ def upload(parts, token=None, zone=None, prefer=None, folder_id=None):
                 if not guest_token:
                     guest_token = data.get("guestToken") or guest_token
                 results.append({"part": os.path.basename(part), "data": data})
-                log(f"  [{index}/{len(parts)}] uploaded: {data.get('downloadPage', '(no link)')}")
+                log(f"  [{index}/{len(parts)}] uploaded {os.path.basename(part)}")
                 break
             except (RuntimeError, OSError, http.client.HTTPException, urllib.error.URLError) as exc:
                 last_error = exc
@@ -341,11 +341,7 @@ def main():
         if folder and len(result["parts"]) > 1:
             code = results[0]["data"].get("parentFolderCode") if results else ""
             result["folder"] = f"https://gofile.io/d/{code}" if code else ""
-        log("")
-        if result["link"]:
-            log(f"download link: {result['link']}")
-        if result["folder"]:
-            log(f"folder with all parts: {result['folder']}")
+        log(f"uploaded {len(result['parts'])} file(s); links were not printed")
 
     if args.json_out:
         os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
